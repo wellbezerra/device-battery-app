@@ -4,8 +4,8 @@ Aplicativo desktop em Python + GTK 3 para Linux (Ubuntu / GNOME com Ubuntu AppIn
 
 ## Recursos
 
-- **Indicador na barra superior (`StatusNotifierItem` + `DBusMenu`)**: exibe o ícone do app e os percentuais ao vivo ao lado dos aplicativos em execução no topo direito.
-- **Monitoramento em tempo real via UPower D-Bus**: detecta automaticamente dispositivos conectados/desconectados, carregamento (`⚡`) e dispositivos com nível aproximado (`BatteryLevel`).
+- **Indicador na barra superior (`StatusNotifierItem` + `DBusMenu`)**: exibe o ícone minimalista do app e os percentuais ao vivo ao lado dos aplicativos em execução no topo direito.
+- **Monitoramento em tempo real via UPower, BlueZ e PulseAudio**: detecta automaticamente dispositivos USB/HID++ e Bluetooth (incluindo fones de ouvido via `bluetooth.battery` do PulseAudio e `org.bluez.Battery1`), carregamento (`⚡`) e dispositivos com nível aproximado (`BatteryLevel`).
 - **Painel visual em GTK 3**: mostra os dispositivos com ícone, estado e barra de progresso.
 - **Notificações de bateria baixa**: alerta via `libnotify` quando algum dispositivo conectado atingir `<= 20%` fora da tomada.
 - **Preferências persistidas**:

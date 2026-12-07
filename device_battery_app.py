@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -200,6 +201,31 @@ def get_device_state_label(state):
     return mapping.get(state, 'Conectado')
 
 
+def extract_mac_key(text):
+    if not text:
+        return ''
+    match = re.search(r'(?:[0-9a-fA-F]{2}[:_-]){5}[0-9a-fA-F]{2}', text)
+    if match:
+        return re.sub(r'[:_-]', '', match.group(0)).lower()
+    return ''
+
+
+def map_form_factor_icon(form_factor, icon_hint=''):
+    ff = (form_factor or '').lower()
+    hint = (icon_hint or '').lower()
+    if 'headset' in ff or 'headset' in hint:
+        return 'audio-headset-symbolic'
+    if 'headphone' in ff or 'headphone' in hint:
+        return 'audio-headphones-symbolic'
+    if 'speaker' in ff or 'speaker' in hint:
+        return 'audio-speakers-symbolic'
+    if 'mouse' in ff or 'mouse' in hint:
+        return 'input-mouse-symbolic'
+    if 'keyboard' in ff or 'keyboard' in hint:
+        return 'input-keyboard-symbolic'
+    return 'audio-headphones-symbolic'
+
+
 class DeviceInfo:
     def __init__(self, path, proxy):
         self.path = path
@@ -255,6 +281,29 @@ class DeviceInfo:
             return DEVICE_KIND_ICON[self.kind]
         icon = get_prop_str(self.proxy, 'IconName').strip()
         return icon or 'battery-symbolic'
+
+    @property
+    def mac_key(self):
+        return extract_mac_key(get_prop_str(self.proxy, 'NativePath')) or extract_mac_key(self.path)
+
+
+class ExternalBatteryDevice:
+    def __init__(self, path, name, pct, icon_name, state=int(UPower.DeviceState.DISCHARGING), mac_key=''):
+        self.path = path
+        self.name = name
+        self._pct = max(0, min(100, int(round(pct))))
+        self.icon_name = icon_name
+        self.state = state
+        self.power_supply = False
+        self.mac_key = mac_key or extract_mac_key(path)
+
+    @property
+    def is_charging(self):
+        return self.state == int(UPower.DeviceState.CHARGING)
+
+    @property
+    def percentage(self):
+        return self._pct, f'{self._pct}%'
 
 
 class UPowerMonitor:
@@ -361,6 +410,222 @@ class UPowerMonitor:
         return result
 
 
+class BluezBatteryMonitor:
+    def __init__(self, on_change):
+        self._on_change = on_change
+        self._devices = {}
+        self._signal_ids = []
+        self._conn = None
+        try:
+            self._conn = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            self._signal_ids.append(
+                self._conn.signal_subscribe(
+                    'org.bluez',
+                    'org.freedesktop.DBus.ObjectManager',
+                    'InterfacesAdded',
+                    None,
+                    None,
+                    Gio.DBusSignalFlags.NONE,
+                    lambda *_args: self.refresh(),
+                )
+            )
+            self._signal_ids.append(
+                self._conn.signal_subscribe(
+                    'org.bluez',
+                    'org.freedesktop.DBus.ObjectManager',
+                    'InterfacesRemoved',
+                    None,
+                    None,
+                    Gio.DBusSignalFlags.NONE,
+                    lambda *_args: self.refresh(),
+                )
+            )
+            self._signal_ids.append(
+                self._conn.signal_subscribe(
+                    'org.bluez',
+                    'org.freedesktop.DBus.Properties',
+                    'PropertiesChanged',
+                    None,
+                    'org.bluez.Battery1',
+                    Gio.DBusSignalFlags.NONE,
+                    lambda *_args: self.refresh(),
+                )
+            )
+            self.refresh()
+        except Exception as exc:
+            print(f'Erro ao iniciar monitor BlueZ: {exc}', file=sys.stderr)
+
+    def refresh(self):
+        if not self._conn:
+            return
+        self._conn.call(
+            'org.bluez',
+            '/',
+            'org.freedesktop.DBus.ObjectManager',
+            'GetManagedObjects',
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            -1,
+            None,
+            self._on_objects_ready,
+        )
+
+    def _on_objects_ready(self, conn, res):
+        try:
+            result = conn.call_finish(res)
+            objs = result.unpack()[0]
+        except Exception:
+            return
+
+        found = {}
+        for path, ifaces in objs.items():
+            dev = ifaces.get('org.bluez.Device1')
+            batt = ifaces.get('org.bluez.Battery1')
+            if not dev or not batt or not dev.get('Connected'):
+                continue
+            pct = batt.get('Percentage')
+            if pct is None:
+                continue
+            name = (dev.get('Alias') or dev.get('Name') or path.split('/')[-1]).strip()
+            icon = map_form_factor_icon('', dev.get('Icon', ''))
+            found[path] = ExternalBatteryDevice(
+                path=f'bluez:{path}',
+                name=name,
+                pct=pct,
+                icon_name=icon,
+                mac_key=extract_mac_key(path),
+            )
+
+        self._devices = found
+        self._on_change()
+
+    def get_devices(self):
+        return list(self._devices.values())
+
+    def destroy(self):
+        if self._conn:
+            for sid in self._signal_ids:
+                self._conn.signal_unsubscribe(sid)
+        self._signal_ids.clear()
+
+
+class PulseAudioBatteryMonitor:
+    def __init__(self, on_change):
+        self._on_change = on_change
+        self._devices = {}
+        self._sub_proc = None
+        self._sub_stream = None
+        self._cancellable = Gio.Cancellable()
+        self._start_subscribe()
+        self.refresh()
+
+    @staticmethod
+    def _make_launcher():
+        launcher = Gio.SubprocessLauncher.new(
+            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
+        )
+        launcher.setenv('LC_ALL', 'C', True)
+        return launcher
+
+    def _start_subscribe(self):
+        try:
+            launcher = self._make_launcher()
+            self._sub_proc = launcher.spawnv(['pactl', 'subscribe'])
+            stdout = self._sub_proc.get_stdout_pipe()
+            self._sub_stream = Gio.DataInputStream.new(stdout)
+            self._read_next_event()
+        except Exception as exc:
+            print(f'pactl subscribe indisponível: {exc}', file=sys.stderr)
+
+    def _read_next_event(self):
+        if not self._sub_stream or self._cancellable.is_cancelled():
+            return
+        self._sub_stream.read_line_async(
+            GLib.PRIORITY_DEFAULT,
+            self._cancellable,
+            self._on_event_line,
+        )
+
+    def _on_event_line(self, stream, res):
+        try:
+            line_bytes, _ = stream.read_line_finish(res)
+        except Exception:
+            return
+        if line_bytes is None:
+            return
+        line = line_bytes.decode('utf-8', errors='replace')
+        if ' on card' in line:
+            self.refresh()
+        self._read_next_event()
+
+    def refresh(self):
+        if self._cancellable.is_cancelled():
+            return
+        try:
+            launcher = self._make_launcher()
+            proc = launcher.spawnv(['pactl', '-f', 'json', 'list', 'cards'])
+            proc.communicate_utf8_async(None, self._cancellable, self._on_cards_done)
+        except Exception as exc:
+            print(f'Erro ao consultar pactl: {exc}', file=sys.stderr)
+
+    @staticmethod
+    def parse_cards_json(raw_json):
+        devices = {}
+        cards = json.loads(raw_json)
+        for card in cards:
+            props = card.get('properties') or {}
+            batt_str = props.get('bluetooth.battery')
+            if not batt_str:
+                continue
+            match = re.search(r'(\d+)', str(batt_str))
+            if not match:
+                continue
+            pct = int(match.group(1))
+            bluez_path = props.get('bluez.path') or card.get('name') or ''
+            name = (
+                props.get('device.description')
+                or props.get('bluez.alias')
+                or card.get('name')
+                or 'Fone Bluetooth'
+            ).strip()
+            icon = map_form_factor_icon(
+                props.get('device.form_factor', ''),
+                props.get('device.icon_name', ''),
+            )
+            key = f'pulse:{bluez_path}'
+            devices[key] = ExternalBatteryDevice(
+                path=key,
+                name=name,
+                pct=pct,
+                icon_name=icon,
+                mac_key=extract_mac_key(bluez_path) or extract_mac_key(card.get('name', '')),
+            )
+        return devices
+
+    def _on_cards_done(self, proc, res):
+        try:
+            ok, stdout, _stderr = proc.communicate_utf8_finish(res)
+            if not ok or not stdout:
+                return
+            self._devices = self.parse_cards_json(stdout)
+            self._on_change()
+        except Exception as exc:
+            print(f'Erro ao interpretar pactl list cards: {exc}', file=sys.stderr)
+
+    def get_devices(self):
+        return list(self._devices.values())
+
+    def destroy(self):
+        self._cancellable.cancel()
+        if self._sub_proc:
+            try:
+                self._sub_proc.force_exit()
+            except Exception:
+                pass
+            self._sub_proc = None
+
+
 class TrayIndicator:
     def __init__(self, on_open_window, on_refresh, on_quit):
         self._on_open_window = on_open_window
@@ -454,6 +719,19 @@ class TrayIndicator:
         except Exception as exc:
             print(f'Erro ao emitir sinal {name}: {exc}', file=sys.stderr)
 
+    def _select_tray_icon(self, devices):
+        if not devices:
+            return f'{ICON_NAME}-empty'
+
+        has_low = any(not d.is_charging and 0 < d.percentage[0] <= 20 for d in devices)
+        if has_low:
+            return f'{ICON_NAME}-low'
+
+        if any(d.is_charging for d in devices):
+            return f'{ICON_NAME}-charging'
+
+        return ICON_NAME
+
     def update(self, devices, show_device_name=False):
         if not devices:
             new_label = '—'
@@ -473,6 +751,11 @@ class TrayIndicator:
             new_desc = ' | '.join(desc_parts)
 
         self._accessible_desc = new_desc
+        new_icon = self._select_tray_icon(devices)
+        if new_icon != self._icon_name:
+            self._icon_name = new_icon
+            self._emit_signal('NewIcon')
+
         if new_label != self._label:
             self._label = new_label
             self._emit_signal(
@@ -734,6 +1017,8 @@ class DeviceBatteryApplication(Gtk.Application):
         self._window = None
         self._tray = None
         self._monitor = None
+        self._bluez_monitor = None
+        self._pulse_monitor = None
         self._low_notified = set()
 
     def do_startup(self):
@@ -746,7 +1031,9 @@ class DeviceBatteryApplication(Gtk.Application):
             on_quit=self.quit_app,
         )
         self._monitor = UPowerMonitor(on_change=self._on_devices_changed)
-        GLib.timeout_add_seconds(60, self._periodic_refresh)
+        self._bluez_monitor = BluezBatteryMonitor(on_change=self._on_devices_changed)
+        self._pulse_monitor = PulseAudioBatteryMonitor(on_change=self._on_devices_changed)
+        GLib.timeout_add_seconds(30, self._periodic_refresh)
 
     def do_command_line(self, command_line):
         args = command_line.get_arguments()
@@ -775,18 +1062,45 @@ class DeviceBatteryApplication(Gtk.Application):
     def refresh_devices(self):
         if self._monitor:
             self._monitor.refresh_all()
+        if self._bluez_monitor:
+            self._bluez_monitor.refresh()
+        if self._pulse_monitor:
+            self._pulse_monitor.refresh()
         self._on_devices_changed()
 
     def _periodic_refresh(self):
         self.refresh_devices()
         return True
 
+    def _collect_all_devices(self):
+        devices = []
+        seen_macs = set()
+
+        if self._monitor:
+            for dev in self._monitor.get_devices(
+                include_internal=self.config.get('include_internal_battery', False)
+            ):
+                devices.append(dev)
+                if dev.mac_key:
+                    seen_macs.add(dev.mac_key)
+
+        for monitor in (self._bluez_monitor, self._pulse_monitor):
+            if not monitor:
+                continue
+            for dev in monitor.get_devices():
+                if dev.mac_key and dev.mac_key in seen_macs:
+                    continue
+                devices.append(dev)
+                if dev.mac_key:
+                    seen_macs.add(dev.mac_key)
+
+        devices.sort(key=lambda d: (1 if d.power_supply else 0, d.name.lower()))
+        return devices
+
     def _on_devices_changed(self):
         if not self._monitor:
             return
-        devices = self._monitor.get_devices(
-            include_internal=self.config.get('include_internal_battery', False)
-        )
+        devices = self._collect_all_devices()
         if self._tray:
             self._tray.update(
                 devices,
@@ -817,6 +1131,12 @@ class DeviceBatteryApplication(Gtk.Application):
                 self._low_notified.discard(dev.path)
 
     def quit_app(self):
+        if self._bluez_monitor:
+            self._bluez_monitor.destroy()
+            self._bluez_monitor = None
+        if self._pulse_monitor:
+            self._pulse_monitor.destroy()
+            self._pulse_monitor = None
         if self._tray:
             self._tray.destroy()
             self._tray = None
